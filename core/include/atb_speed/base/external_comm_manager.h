@@ -61,6 +61,12 @@ public:
 
     std::string PrintCommInfo();
 
+    // xLLM extension: allow injection of an externally-built global HCCL
+    // communicator so ExternalCommManager::Init short-circuits and skips
+    // its own atb::Comm::CreateHcclComm call, which fails without a rank
+    // table on caihao-cann9 CANN 9.0.0 setups.
+    void SetGlobalComm(HcclComm comm) { this->globalComm_ = comm; }
+
     uint32_t worldSize_ = 0;
     uint32_t rank_;
     std::string rankTableFile_ = "";
