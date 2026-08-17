@@ -78,7 +78,9 @@ std::map<std::string, std::vector<std::string>> GetSparseMoeInTensorCandidates()
         },
         {"fp32_gate_input", {
             "in_hiddenstates_fp32"}
-        }
+        },
+        // R3-alt3 Day 2-C experts LoRA (down-only):
+        {"experts_lora_down", {"in_moe_down_lora_a", "in_moe_down_lora_b"}}
     };
     return moeMlpInTensorCandidates;
 }
@@ -190,6 +192,10 @@ std::map<std::string, uint32_t> ConstructTensorMap(
     }
     if (param.forceMoeFusedAddTopkAddNumFp32) {
         interTensorList.push_back(FUSED_ADD_TOPK_ADDNUM_FP32);
+    }
+    // R3-alt3 Day 2-C experts LoRA (down-only):
+    if (param.supportLora) {
+        AddTensorToList(moeMlpInTensorCandidates, "experts_lora_down", inTensorList);
     }
     inTensorNum = inTensorList.size();
     outTensorNum = outTensorList.size();
@@ -676,6 +682,9 @@ atb::Status CreateVectorNorm(std::map<std::string, uint32_t> &tensorMap, atb::Gr
 
 atb::Status SetDynamicExpertParam(atb_speed::common::DynamicEpMoEParam &dynamicExpertParam, const SparseMoeParam &param)
 {
+    // R3-alt3 Day 2-C: forward LoRA config to MoeMlp (via DynamicEpMoEParam)
+    dynamicExpertParam.supportLora = param.supportLora;
+    dynamicExpertParam.loraEnableGMM = param.loraEnableGMM;
     dynamicExpertParam.transpose = param.transpose;
     dynamicExpertParam.topk = param.num.at(0);
     if (param.mixSharedRouting) {
@@ -859,6 +868,13 @@ std::list<std::string> GetOutTensorName(const SparseMoeParam &param)
             nameList.push_back("in_dynamic_ep_idx");
             nameList.push_back("in_moe_idx");
         }
+    }
+    // R3-alt3 Day 2-C experts LoRA (down-only fast path):
+    // Append 2 lora tensor names so DynamicEpMoE node's inTensorIds matches
+    // its inputNum (base + 2 = 18 for down-only path Y).
+    if (param.supportLora) {
+        nameList.push_back("in_moe_down_lora_a");
+        nameList.push_back("in_moe_down_lora_b");
     }
     return nameList;
 }

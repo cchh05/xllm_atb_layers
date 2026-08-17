@@ -93,7 +93,9 @@ std::map<std::string, std::vector<std::string>> GetMoeMlpInTensorCandidates()
         },
         {"ep", {
             "in_zero_hot", "in_start_expert_idx", "in_device_expert_count", "in_padding_idx"}
-        }
+        },
+        // R3-alt3 Day 2-C experts LoRA (down-only):
+        {"experts_lora_down", {"in_moe_down_lora_a", "in_moe_down_lora_b"}}
     };
     return moeMlpInTensorCandidates;
 }
@@ -215,6 +217,12 @@ atb::Status AddIntermediateTensor(const MoeMlpParam &param, std::vector<std::str
     if (param.enableInitRoutingCutoff) {
         AddTensorToList(moeMlpInterTensorCandidates, "initrouting_cutoff", interTensorList);
     }
+    // R3-alt3 Day 2-C experts LoRA (down-only):
+    if (param.supportLora) {
+        interTensorList.push_back("intermediate_down_lora_a_out");
+        interTensorList.push_back("intermediate_down_lora_delta");
+        interTensorList.push_back("intermediate_mlp_out_with_lora");
+    }
     return atb::NO_ERROR;
 }
 
@@ -229,6 +237,10 @@ std::map<std::string, uint32_t> ConstructTensorMap(
     AddTensorToList(moeMlpInTensorCandidates, "default", inTensorList);
     if (param.hasMoeEp) {
         AddTensorToList(moeMlpInTensorCandidates, "ep", inTensorList);
+    }
+    // R3-alt3 Day 2-C experts LoRA (down-only):
+    if (param.supportLora) {
+        AddTensorToList(moeMlpInTensorCandidates, "experts_lora_down", inTensorList);
     }
 
     AddIntermediateTensor(param, interTensorList);
@@ -793,7 +805,11 @@ atb::Status CreateMoeTokenUnpermute(
     atb::Node unpermuteNode;
     unpermuteNode.operation = new atb_speed::common::MoeTokenUnpermuteOperation("MoeTokenUnpermuteNode");
     unpermuteNode.outTensorIds = {GetTensorIdx(tensorMap, "out_moe_mlp_result")};
-    unpermuteNode.inTensorIds = {GetTensorIdx(tensorMap, "intermediate_mlp_out"),
+    // R3-alt3 Day 2-C experts LoRA (down-only): when supportLora, read the
+    // LoRA-added mlp_out tensor produced by AddNode after AddLoraA/B.
+    const std::string mlp_out_name = param.supportLora ?
+        "intermediate_mlp_out_with_lora" : "intermediate_mlp_out";
+    unpermuteNode.inTensorIds = {GetTensorIdx(tensorMap, mlp_out_name),
                                  GetTensorIdx(tensorMap, "intermediate_idx"),
                                 // shiftedTopKtranslated
                                  GetTensorIdx(tensorMap, param.hasMoeEp && !param.shiftedTopK ? \
@@ -1154,6 +1170,60 @@ atb::Status CreateFusedRouting(
             CHECK_OPERATION_STATUS_RETURN(CreateActivationBlock(tensorMap, param, opGraph));
             CHECK_OPERATION_STATUS_RETURN(CreateGmm1(tensorMap, opGraph, param));
     	}
+    }
+
+    // R3-alt3 Day 2-C experts LoRA (down-only): after CreateGmm1, before Unpermute.
+    // Node A: swish @ A_down (grouped) → intermediate_down_lora_a_out [tokens, r]
+    // Node B: tmp @ B_down (grouped) → intermediate_down_lora_delta [tokens, hidden]
+    // Node C: ElewiseAdd(intermediate_mlp_out, delta) → intermediate_mlp_out_with_lora
+    // CreateMoeTokenUnpermute below reads intermediate_mlp_out_with_lora when supportLora.
+    if (param.supportLora) {
+        atb::Node loraDownANode;
+        atb_speed::common::AclNNGroupedMatmulParam gmmParamA;
+        gmmParamA.transposeB = false;  // A_down is [E, in_local, r]
+        gmmParamA.outDataType = param.isBF16 ? ACL_BF16 : ACL_FLOAT16;
+        gmmParamA.groupListType = 1;  // matches CreateGmm path (initRoutingV3 → int64)
+        loraDownANode.operation = new atb_speed::common::GroupedMatmulOperation(
+            "expertsLoraDownA", gmmParamA);
+        loraDownANode.inTensorIds = {
+            GetTensorIdx(tensorMap, "intermediate_swish_out"),
+            GetTensorIdx(tensorMap, "in_moe_down_lora_a"),
+            GetTensorIdx(tensorMap, "intermediate_group_list_int64")
+        };
+        loraDownANode.outTensorIds = {
+            GetTensorIdx(tensorMap, "intermediate_down_lora_a_out")
+        };
+        opGraph.nodes.push_back(loraDownANode);
+
+        atb::Node loraDownBNode;
+        atb_speed::common::AclNNGroupedMatmulParam gmmParamB;
+        gmmParamB.transposeB = false;  // B_down is [E, r, hidden]
+        gmmParamB.outDataType = param.isBF16 ? ACL_BF16 : ACL_FLOAT16;
+        gmmParamB.groupListType = 1;
+        loraDownBNode.operation = new atb_speed::common::GroupedMatmulOperation(
+            "expertsLoraDownB", gmmParamB);
+        loraDownBNode.inTensorIds = {
+            GetTensorIdx(tensorMap, "intermediate_down_lora_a_out"),
+            GetTensorIdx(tensorMap, "in_moe_down_lora_b"),
+            GetTensorIdx(tensorMap, "intermediate_group_list_int64")
+        };
+        loraDownBNode.outTensorIds = {
+            GetTensorIdx(tensorMap, "intermediate_down_lora_delta")
+        };
+        opGraph.nodes.push_back(loraDownBNode);
+
+        atb::Node addNode;
+        atb::infer::ElewiseParam addParam;
+        addParam.elewiseType = atb::infer::ElewiseParam::ElewiseType::ELEWISE_ADD;
+        CREATE_OPERATION(addParam, &addNode.operation);
+        addNode.inTensorIds = {
+            GetTensorIdx(tensorMap, "intermediate_mlp_out"),
+            GetTensorIdx(tensorMap, "intermediate_down_lora_delta")
+        };
+        addNode.outTensorIds = {
+            GetTensorIdx(tensorMap, "intermediate_mlp_out_with_lora")
+        };
+        opGraph.nodes.push_back(addNode);
     }
 
     CHECK_OPERATION_STATUS_RETURN(CreateMoeTokenUnpermute(tensorMap, param, opGraph));

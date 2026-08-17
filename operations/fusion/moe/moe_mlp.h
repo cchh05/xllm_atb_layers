@@ -80,6 +80,9 @@ struct MoeMlpParam {
     int64_t numDanglingSharedExperts = 0;
     uint32_t numOfRedundantExpert = 0;
     bool enableIndexGmm = false;
+    // R3-alt3 experts LoRA (Day 2-C, down-only fast path):
+    bool supportLora = false;
+    bool loraEnableGMM = false;
 };
 
 /// This funciton creates a sub-graph that performs the FFN of a model with MoE structure

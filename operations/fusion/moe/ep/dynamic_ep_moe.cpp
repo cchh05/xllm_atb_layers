@@ -47,6 +47,8 @@ std::map<std::string, std::vector<std::string>> GetDynamicEpMoEInTensorCandidate
         {"dynamic_ep", {
             "in_buffer_idx", "in_moe_idx"}
         },
+        // R3-alt3 Day 2-C experts LoRA (down-only fast path):
+        {"experts_lora_down", {"in_moe_down_lora_a", "in_moe_down_lora_b"}},
     };
     return dynamicEpMoEInTensorCandidates;
 }
@@ -91,6 +93,10 @@ std::map<std::string, uint32_t> ConstructDynamicEpTensorMap(
         if (param.isDynamicEp) {
             AddTensorToList(dynamicEpMoEInTensorCandidates, "dynamic_ep", inTensorList);
         }
+    }
+    // R3-alt3 Day 2-C experts LoRA (down-only fast path):
+    if (param.supportLora) {
+        AddTensorToList(dynamicEpMoEInTensorCandidates, "experts_lora_down", inTensorList);
     }
     if (param.hasMoeEp && param.isDynamicEp && !param.enableMoeDistribute && !param.enableLcocAll2All) {
         AddTensorToList(dynamicEpMoEInterTensorCandidates, "default", interTensorList);
@@ -307,6 +313,9 @@ atb::Status SetMoeMlpParam(atb_speed::common::MoeMlpParam &mlpExpertParam, const
     mlpExpertParam.numOfRedundantExpert = param.numOfRedundantExpert;
     mlpExpertParam.enableIndexGmm = param.enableIndexGmm;
     mlpExpertParam.swigluBackend = param.swigluBackend;
+    // R3-alt3 Day 2-C experts LoRA (down-only):
+    mlpExpertParam.supportLora = param.supportLora;
+    mlpExpertParam.loraEnableGMM = param.loraEnableGMM;
     return atb::NO_ERROR;
 }
 
@@ -349,6 +358,11 @@ atb::Status CreateMoeMlp(std::map<std::string, uint32_t> &tensorMap, const Dynam
         expertNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "in_start_expert_idx"));
         expertNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "in_device_expert_count"));
         expertNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "in_padding_idx"));
+    }
+    // R3-alt3 Day 2-C experts LoRA (down-only fast path):
+    if (param.supportLora) {
+        expertNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "in_moe_down_lora_a"));
+        expertNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "in_moe_down_lora_b"));
     }
     ATB_SPEED_LOG_DEBUG("Expert Group calculation success");
     return atb::NO_ERROR;

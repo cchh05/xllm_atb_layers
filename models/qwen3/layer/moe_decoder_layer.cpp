@@ -64,7 +64,15 @@ std::map<std::string, std::vector<std::string>> GetQwenMoeLayerInTensorCandidate
         {"q_len", {"in_q_len"}},
         {"acl_graph", {"paged_attention_tiling_data"}},
         {"externel_add_norm", {"in_residual"}},
-        {"quant_externel_add_norm", {"quant_add_norm_scaling", "quant_add_norm_offset"}} 
+        {"quant_externel_add_norm", {"quant_add_norm_scaling", "quant_add_norm_offset"}},
+        // D-A-1 attn-only LoRA (mirror base/layer/decoder_layer.cpp:69-73)
+        {"lora_common", {"in_seq_len_cum_sum"}},
+        {"lora_attn", {
+            "in_qkv_lora_a_0", "in_qkv_lora_b_0", "in_qkv_lora_a_1", "in_qkv_lora_b_1",
+            "in_qkv_lora_a_2", "in_qkv_lora_b_2", "in_qkv_dense_lora_a", "in_qkv_dense_lora_b"}
+        },
+        // R3-alt3 Day 2-C experts LoRA (down-only fast path):
+        {"experts_lora_down", {"in_moe_down_lora_a", "in_moe_down_lora_b"}}
     };
     return qwenMoeLayerInTensorCandidates;
 }
@@ -107,6 +115,17 @@ std::map<std::string, uint32_t> QwenMoeConstructTensorMap(
     }
     if (param.enableAclGraphPagedAttention && !param.isPrefill) {
         atb_speed::common::AddTensorToList(qwenMoeLayerInTensorCandidates, "acl_graph", inTensorList);
+    }
+    // R3-alt3 Y-alt2: split enableLora into enableAttnLora + enableExpertsLora.
+    // lora_common (in_seq_len_cum_sum) is shared, add once when either gate is on.
+    if (param.enableAttnLora || param.enableExpertsLora) {
+        atb_speed::common::AddTensorToList(qwenMoeLayerInTensorCandidates, "lora_common", inTensorList);
+    }
+    if (param.enableAttnLora) {
+        atb_speed::common::AddTensorToList(qwenMoeLayerInTensorCandidates, "lora_attn", inTensorList);
+    }
+    if (param.enableExpertsLora) {
+        atb_speed::common::AddTensorToList(qwenMoeLayerInTensorCandidates, "experts_lora_down", inTensorList);
     }
     if (param.enableAclnnExternelAddRmsNorm){
     	atb_speed::common::AddTensorToList(qwenMoeLayerIntermediateTensorCandidates, "default_add_norm", intermediateTensorList);
@@ -153,6 +172,8 @@ atb::Status SetFusionAttentionParam(
     fusionAttentionParam.packQuantType = param.packQuantType.at(0);
     fusionAttentionParam.supportLcoc = param.enableLcoc;
     fusionAttentionParam.enableSplitFuse = param.enableSplitFuse;
+    // R3-alt3 Y-alt2: fusion attention LoRA branch gated on attn-only flag.
+    fusionAttentionParam.supportLora = param.enableAttnLora;
     atb::infer::RmsNormParam attenRmsNormParam;
     attenRmsNormParam.layerType = atb::infer::RmsNormParam::RmsNormType::RMS_NORM_NORM;
     attenRmsNormParam.normParam.epsilon = param.normEps;
@@ -262,6 +283,18 @@ atb::Status SetFusionAttentionNode(const MoeDecoderLayerParam &param, atb::Graph
         attnInTensorNames.push_back("in_q_norm_weight");
         attnInTensorNames.push_back("in_k_norm_weight");
     }
+    // R3-alt3 Y-alt2: append lora_common (1) + lora_attn (8) only when attn LoRA on.
+    if (param.enableAttnLora) {
+        attnInTensorNames.push_back("in_seq_len_cum_sum");
+        attnInTensorNames.push_back("in_qkv_lora_a_0");
+        attnInTensorNames.push_back("in_qkv_lora_b_0");
+        attnInTensorNames.push_back("in_qkv_lora_a_1");
+        attnInTensorNames.push_back("in_qkv_lora_b_1");
+        attnInTensorNames.push_back("in_qkv_lora_a_2");
+        attnInTensorNames.push_back("in_qkv_lora_b_2");
+        attnInTensorNames.push_back("in_qkv_dense_lora_a");
+        attnInTensorNames.push_back("in_qkv_dense_lora_b");
+    }
 
     std::vector<std::string> attnOutTensorNames = {"intermediate_attention_out"};
     if (param.enableAclnnExternelAddRmsNorm){
@@ -359,6 +392,9 @@ atb::Status SetMoeNode(const MoeDecoderLayerParam &param, atb::GraphParam &opGra
     sparseMoeParam.gateUpTransposeB = param.moeLinearTransposeType[atb_speed::common::SparseMoeIdx::MOE_MLP_GATE_IDX];
     sparseMoeParam.downTransposeB = param.moeLinearTransposeType[atb_speed::common::SparseMoeIdx::MOE_MLP_DOWN_IDX];
     sparseMoeParam.packQuantType = param.packQuantType.at(1);
+    // R3-alt3 Y-alt2: forward experts-only LoRA config to SparseMoe / MoeMlp
+    sparseMoeParam.supportLora = param.enableExpertsLora;
+    sparseMoeParam.loraEnableGMM = param.enableExpertsLora;
     atb_speed::common::CreateSparseMoeOperation(sparseMoeParam, &moeNode.operation);
     if (moeNode.operation == nullptr) {
         ATB_SPEED_LOG_ERROR("SparseMoe op is nullptr: ");
@@ -374,6 +410,11 @@ atb::Status SetMoeNode(const MoeDecoderLayerParam &param, atb::GraphParam &opGra
         "in_mlp_down_bias_expert", "in_mlp_down_descale_expert", "in_mlp_down_offset_expert",
         "in_mlp_down_scale_expert", "in_mlp_down_compress_idx_expert", "in_expert_array",
         "in_expert_group", "in_one_hot", "in_zero_hot"};
+    // R3-alt3 Y-alt2 experts LoRA (down-only fast path):
+    if (param.enableExpertsLora) {
+        moeInTensorNames.push_back("in_moe_down_lora_a");
+        moeInTensorNames.push_back("in_moe_down_lora_b");
+    }
     moeNode.inTensorIds = atb_speed::common::GetTensorIdxList(tensorMap, moeInTensorNames);
     moeNode.outTensorIds = atb_speed::common::GetTensorIdxList(tensorMap, {"intermediate_moe_out"});
 

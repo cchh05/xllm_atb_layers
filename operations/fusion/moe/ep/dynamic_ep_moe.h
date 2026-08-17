@@ -84,6 +84,9 @@ struct DynamicEpMoEParam {
 
     bool mixSharedRouting = false;
     bool enableInitRoutingV3 = false;
+    // R3-alt3 Day 2-C experts LoRA (down-only, plumbed from SparseMoeParam → MoeMlpParam):
+    bool supportLora = false;
+    bool loraEnableGMM = false;
 };
 
 atb::Status CreateDynamicEpMoEOperation(const DynamicEpMoEParam &param, atb::Operation **operation);

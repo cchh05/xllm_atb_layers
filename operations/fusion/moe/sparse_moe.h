@@ -114,6 +114,9 @@ struct SparseMoeParam {
     bool mixSharedRouting = false;
     bool enableIndexGmm = false;
     bool enableInitRoutingV3 = false;
+    // R3-alt3 experts LoRA (Day 2-C, down-only fast path):
+    bool supportLora = false;
+    bool loraEnableGMM = false;
 };
 
 /// This function creates the graph of the MoE of a model.

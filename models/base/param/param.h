@@ -92,6 +92,13 @@ public:
     bool enableSplitFuse = false;
     /// A flag indicating whether lora is enabled
     bool enableLora = false;
+    /// R3-alt3 Y-alt2: independent attn LoRA gate. When adapter has no attn
+    /// keys (moe-only), keep this false so the attn RmsNorm/qkv graph does
+    /// not consume undefined LoRA A/B slots.
+    bool enableAttnLora = false;
+    /// R3-alt3 Y-alt2: independent experts LoRA gate. Wires SparseMoe /
+    /// DynamicEpMoE / MoeMlp down-lora branch when true.
+    bool enableExpertsLora = false;
     /// A flag indicating whether the group matmul operation is enabled;
     /// it should be activated when batch inputs include multiple LoRA adapters
     bool loraEnableGMM = false;
@@ -204,6 +211,8 @@ public:
                       << ", enableOmniAttention: " << enableOmniAttention
                       << ", enableSplitFuse: " << enableSplitFuse
                       << ", enableLora: " << enableLora
+                      << ", enableAttnLora: " << enableAttnLora
+                      << ", enableExpertsLora: " << enableExpertsLora
                       << ", useQKNorm: " << useQKNorm
                       << ", loraEnableGMM: " << loraEnableGMM
                       << ", enableKvQuant: " << enableKvQuant
