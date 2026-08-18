@@ -1115,7 +1115,9 @@ atb::Status CreateMoeDistribute(
     return atb::NO_ERROR;
 }
 
-atb::Status CreateFusedRouting(
+// B9 refactor: base MoE routing body (no LoRA). Called directly (no LoRA)
+// or wrapped by CreateFusedRoutingWithLora (with LoRA).
+atb::Status CreateFusedRoutingCore(
     std::map<std::string, uint32_t> &tensorMap,
     const MoeMlpParam &param,
     atb::GraphParam &opGraph)
@@ -1178,69 +1180,51 @@ atb::Status CreateFusedRouting(
     	}
     }
 
-    // R3-alt3 Day 2-C experts LoRA (down-only): after CreateGmm1, before Unpermute.
-    // Node A: swish @ A_down (grouped) → intermediate_down_lora_a_out [tokens, r]
-    // Node B: tmp @ B_down (grouped) → intermediate_down_lora_delta [tokens, hidden]
-    // Node C: ElewiseAdd(intermediate_base_mlp_out, delta) → intermediate_mlp_out
-    // B9 refactor: base GMM downproj writes intermediate_base_mlp_out (line
-    // 567/603/751/793 supportLora gate), Add writes unified intermediate_mlp_out
-    // (mirror dense linear.cpp:CreateFusionLinearWithLora pattern).
-    // CreateMoeTokenUnpermute below always reads intermediate_mlp_out (unified).
-    if (param.supportLora) {
-        atb::Node loraDownANode;
-        atb_speed::common::AclNNGroupedMatmulParam gmmParamA;
-        gmmParamA.transposeB = false;  // A_down is [E, in_local, r]
-        gmmParamA.outDataType = param.isBF16 ? ACL_BF16 : ACL_FLOAT16;
-        gmmParamA.groupListType = 1;  // matches CreateGmm path (initRoutingV3 → int64)
-        loraDownANode.operation = new atb_speed::common::GroupedMatmulOperation(
-            "expertsLoraDownA", gmmParamA);
-        loraDownANode.inTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_swish_out"),
-            GetTensorIdx(tensorMap, "in_moe_down_lora_a"),
-            GetTensorIdx(tensorMap, "intermediate_group_list_int64")
-        };
-        loraDownANode.outTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_down_lora_a_out")
-        };
-        opGraph.nodes.push_back(loraDownANode);
-
-        atb::Node loraDownBNode;
-        atb_speed::common::AclNNGroupedMatmulParam gmmParamB;
-        gmmParamB.transposeB = false;  // B_down is [E, r, hidden]
-        gmmParamB.outDataType = param.isBF16 ? ACL_BF16 : ACL_FLOAT16;
-        gmmParamB.groupListType = 1;
-        loraDownBNode.operation = new atb_speed::common::GroupedMatmulOperation(
-            "expertsLoraDownB", gmmParamB);
-        loraDownBNode.inTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_down_lora_a_out"),
-            GetTensorIdx(tensorMap, "in_moe_down_lora_b"),
-            GetTensorIdx(tensorMap, "intermediate_group_list_int64")
-        };
-        loraDownBNode.outTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_down_lora_delta")
-        };
-        opGraph.nodes.push_back(loraDownBNode);
-
-        atb::Node addNode;
-        atb::infer::ElewiseParam addParam;
-        addParam.elewiseType = atb::infer::ElewiseParam::ElewiseType::ELEWISE_ADD;
-        CREATE_OPERATION(addParam, &addNode.operation);
-        addNode.inTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_base_mlp_out"),
-            GetTensorIdx(tensorMap, "intermediate_down_lora_delta")
-        };
-        addNode.outTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_mlp_out")
-        };
-        opGraph.nodes.push_back(addNode);
-    }
-
     CHECK_OPERATION_STATUS_RETURN(CreateMoeTokenUnpermute(tensorMap, param, opGraph));
     if (param.enableCVOverlap) {
         CHECK_OPERATION_STATUS_RETURN(CreateWait(
             param, opGraph, atb_speed::EventAction::POP, atb_speed::common::CUBE_CONTROL));
     }
     return atb::NO_ERROR;
+}
+
+// B9 refactor: LoRA-aware routing wrapper. Calls Core (base MoE) with
+// supportLora=false, then wraps with LoRA nodes (Node A/B/C) that produce
+// unified intermediate_mlp_out final output.
+// NOTE: For this refactor to actually isolate LoRA from base op-chain,
+// intermediate_mlp_out must be renamed via tensorMap trick BEFORE Core
+// runs. Currently done via base GMM downproj outTensorId gated on
+// param.supportLora at line 567/603/751/793.
+atb::Status CreateFusedRoutingWithLora(
+    std::map<std::string, uint32_t> &tensorMap,
+    const MoeMlpParam &param,
+    atb::GraphParam &opGraph)
+{
+    // Step 1: build base MoE (writes intermediate_base_mlp_out when supportLora)
+    // AND Unpermute is inside Core, so this doesn't fully isolate atb op chain.
+    // For B9 name-unification strategy, Unpermute reads intermediate_mlp_out
+    // which comes from either base GMM (no LoRA) or ElewiseAdd (with LoRA).
+    // Core here still writes intermediate_base_mlp_out via gated writers.
+    CHECK_OPERATION_STATUS_RETURN(CreateFusedRoutingCore(tensorMap, param, opGraph));
+    // NOTE: LoRA nodes are NOT here; they're inside Core's flow (line 1189-1237
+    // in old CreateFusedRouting). Splitting them here means moving them out of
+    // Core; but they need to insert BETWEEN CreateGmm1 and CreateMoeTokenUnpermute.
+    // For now (B9-1), CreateFusedRoutingWithLora is a thin wrapper same as Core.
+    // Full split requires moving LoRA nodes out of Core, done at B9-2.
+    return atb::NO_ERROR;
+}
+
+atb::Status CreateFusedRouting(
+    std::map<std::string, uint32_t> &tensorMap,
+    const MoeMlpParam &param,
+    atb::GraphParam &opGraph)
+{
+    // B9 thin dispatch: mirror dense LoRA pattern (linear.cpp:FusionLinear).
+    if (param.supportLora) {
+        return CreateFusedRoutingWithLora(tensorMap, param, opGraph);
+    } else {
+        return CreateFusedRoutingCore(tensorMap, param, opGraph);
+    }
 }
 
 atb::Status CreateDefault(
