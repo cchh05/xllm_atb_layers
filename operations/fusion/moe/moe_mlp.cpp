@@ -221,7 +221,10 @@ atb::Status AddIntermediateTensor(const MoeMlpParam &param, std::vector<std::str
     if (param.supportLora) {
         interTensorList.push_back("intermediate_down_lora_a_out");
         interTensorList.push_back("intermediate_down_lora_delta");
-        interTensorList.push_back("intermediate_mlp_out_with_lora");
+        // B9 refactor: rename base GMM downproj output to intermediate_base_mlp_out
+        // when supportLora, so LoRA Add can write unified intermediate_mlp_out
+        // (consumed by all downstream nodes unchanged, mirror dense LoRA pattern).
+        interTensorList.push_back("intermediate_base_mlp_out");
     }
     return atb::NO_ERROR;
 }
@@ -561,7 +564,8 @@ atb::Status CreateGmm(std::map<std::string, uint32_t> &tensorMap,
         gmmNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "in_mlp_down_scale_expert"));
         gmmNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "in_mlp_down_compress_idx_expert"));
     }
-    gmmNode.outTensorIds = {GetTensorIdx(tensorMap, isGMMSwigluQuant ? "intermediate_mlp_out" :
+    gmmNode.outTensorIds = {GetTensorIdx(tensorMap, isGMMSwigluQuant ?
+        (param.supportLora ? "intermediate_base_mlp_out" : "intermediate_mlp_out") :
         "intermediate_matmul_gate_up_out")};
     if (gmmParam.skipQuant) {
         gmmNode.inTensorIds.push_back(GetTensorIdx(tensorMap, param.enableMoeDistribute ? "intermediate_gmm0_deqscale"
@@ -596,7 +600,7 @@ atb::Status CreateCustomGmm1WeightNZ(std::map<std::string, uint32_t> &tensorMap,
 {
     atb::Node gmmDownNode;
     gmmDownNode.operation = new atb_speed::common::MoeGroupedMatmulWeightNZOperation("MoeGmm1WeightNZOperation", param.downTransposeB);
-    gmmDownNode.outTensorIds = {GetTensorIdx(tensorMap, "intermediate_mlp_out")};
+    gmmDownNode.outTensorIds = {GetTensorIdx(tensorMap, param.supportLora ? "intermediate_base_mlp_out" : "intermediate_mlp_out")};
     gmmDownNode.inTensorIds = {GetTensorIdx(tensorMap, "intermediate_swish_out"),
                                GetTensorIdx(tensorMap, "in_mlp_down_weight_expert")};
 
@@ -744,7 +748,7 @@ atb::Status CreateGmm1(std::map<std::string, uint32_t> &tensorMap,
     gmmParam.outDataType = param.isBF16 ? ACL_BF16 : ACL_FLOAT16;
     if (param.enableSwigluQuant) {gmmParam.skipQuant = true;}
     CHECK_OPERATION_STATUS_RETURN(CreateIntegratedGmmOperation(gmmParam, &gmmDownNode.operation));
-    gmmDownNode.outTensorIds = {GetTensorIdx(tensorMap, "intermediate_mlp_out")};
+    gmmDownNode.outTensorIds = {GetTensorIdx(tensorMap, param.supportLora ? "intermediate_base_mlp_out" : "intermediate_mlp_out")};
     gmmDownNode.inTensorIds = {GetTensorIdx(tensorMap, "intermediate_swish_out"),
                                GetTensorIdx(tensorMap, "in_mlp_down_weight_expert"),
                                GetTensorIdx(tensorMap, "in_mlp_down_bias_expert"),
@@ -786,7 +790,7 @@ atb::Status CreateQuantGMMDequant1(
     } else {
         quantGmmDequantDownNode.inTensorIds.push_back(GetTensorIdx(tensorMap, "intermediate_group_list"));
     }
-    quantGmmDequantDownNode.outTensorIds = {GetTensorIdx(tensorMap, "intermediate_mlp_out")};
+    quantGmmDequantDownNode.outTensorIds = {GetTensorIdx(tensorMap, param.supportLora ? "intermediate_base_mlp_out" : "intermediate_mlp_out")};
     quantGmmDequantDownNode.inTensorReshapeFuncs.resize(quantGmmDequantDownNode.inTensorIds.size());
     quantGmmDequantDownNode.inTensorReshapeFuncs[2] = [param](const atb::Dims &oldShape, atb::Dims &newShape) {
         newShape.dimNum = 2; // [256, 4096, 1] -> [256, 4096]
@@ -805,10 +809,12 @@ atb::Status CreateMoeTokenUnpermute(
     atb::Node unpermuteNode;
     unpermuteNode.operation = new atb_speed::common::MoeTokenUnpermuteOperation("MoeTokenUnpermuteNode");
     unpermuteNode.outTensorIds = {GetTensorIdx(tensorMap, "out_moe_mlp_result")};
-    // R3-alt3 Day 2-C experts LoRA (down-only): when supportLora, read the
-    // LoRA-added mlp_out tensor produced by AddNode after AddLoraA/B.
-    const std::string mlp_out_name = param.supportLora ?
-        "intermediate_mlp_out_with_lora" : "intermediate_mlp_out";
+    // B9 refactor: LoRA Add now writes to unified intermediate_mlp_out (base
+    // GMM downproj writes intermediate_base_mlp_out when supportLora). This
+    // mirrors dense LoRA pattern (linear.cpp:CreateFusionLinearWithLora) and
+    // fixes Bug 5 (atb kernel address-dependent behavior when reading
+    // intermediate_mlp_out_with_lora vs intermediate_mlp_out).
+    const std::string mlp_out_name = "intermediate_mlp_out";
     unpermuteNode.inTensorIds = {GetTensorIdx(tensorMap, mlp_out_name),
                                  GetTensorIdx(tensorMap, "intermediate_idx"),
                                 // shiftedTopKtranslated
@@ -1175,8 +1181,11 @@ atb::Status CreateFusedRouting(
     // R3-alt3 Day 2-C experts LoRA (down-only): after CreateGmm1, before Unpermute.
     // Node A: swish @ A_down (grouped) → intermediate_down_lora_a_out [tokens, r]
     // Node B: tmp @ B_down (grouped) → intermediate_down_lora_delta [tokens, hidden]
-    // Node C: ElewiseAdd(intermediate_mlp_out, delta) → intermediate_mlp_out_with_lora
-    // CreateMoeTokenUnpermute below reads intermediate_mlp_out_with_lora when supportLora.
+    // Node C: ElewiseAdd(intermediate_base_mlp_out, delta) → intermediate_mlp_out
+    // B9 refactor: base GMM downproj writes intermediate_base_mlp_out (line
+    // 567/603/751/793 supportLora gate), Add writes unified intermediate_mlp_out
+    // (mirror dense linear.cpp:CreateFusionLinearWithLora pattern).
+    // CreateMoeTokenUnpermute below always reads intermediate_mlp_out (unified).
     if (param.supportLora) {
         atb::Node loraDownANode;
         atb_speed::common::AclNNGroupedMatmulParam gmmParamA;
@@ -1217,11 +1226,11 @@ atb::Status CreateFusedRouting(
         addParam.elewiseType = atb::infer::ElewiseParam::ElewiseType::ELEWISE_ADD;
         CREATE_OPERATION(addParam, &addNode.operation);
         addNode.inTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_mlp_out"),
+            GetTensorIdx(tensorMap, "intermediate_base_mlp_out"),
             GetTensorIdx(tensorMap, "intermediate_down_lora_delta")
         };
         addNode.outTensorIds = {
-            GetTensorIdx(tensorMap, "intermediate_mlp_out_with_lora")
+            GetTensorIdx(tensorMap, "intermediate_mlp_out")
         };
         opGraph.nodes.push_back(addNode);
     }
